@@ -1,0 +1,83 @@
+name: macOS check
+on:
+  push:
+    branches: [macos-debug]
+env:
+  VCPKG_VERSION: "2026.04.27"
+  CTEST_PARALLEL_LEVEL: "1"
+
+jobs:
+  macOS-build:
+    runs-on: macos-15
+    env:
+      VCPKG_DEFAULT_TRIPLET: arm64-osx
+
+    steps:
+      # Checks-out your repository under $GITHUB_WORKSPACE, so your job can access it
+      - uses: actions/checkout@v4
+
+      - name: Setup cmake
+        uses: jwlawson/actions-setup-cmake@v2
+        with:
+          cmake-version: "3.x"
+
+      - name: Install system dependencies
+        run: |
+          brew reinstall gfortran # to force having gfortran on PATH because github runners don't have it, just the versioned aliases, i.e. gfortran-11
+                                  # https://github.com/actions/runner-images/blob/main/images/macos/macos-12-Readme.md
+                                  # https://github.com/actions/runner-images/issues/3371#issuecomment-839882565
+                                  # https://github.com/modflowpy/install-gfortran-action and https://github.com/awvwgk/setup-fortran
+          brew install \
+            pkg-config `# for installing libraries with vcpkg`\
+            git \
+            ninja \
+            autoconf automake autoconf-archive
+
+      - uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: ${{ github.job }}
+
+      - uses: friendlyanon/setup-vcpkg@v1 # Setup vcpkg into ${{github.workspace}}
+        with:
+          committish: ${{ env.VCPKG_VERSION }}
+          cache-version: ${{env.VCPKG_VERSION}}
+
+      - name: Install dependencies
+        run: |
+          ${{github.workspace}}/vcpkg/vcpkg install --clean-after-build \
+            eigen3 \
+            tbb \
+            boost-program-options \
+            boost-geometry \
+            gtest \
+            simbody \
+            spdlog
+
+      - name: Generate buildsystem
+        run: |
+          cmake -G Ninja \
+            -D CMAKE_C_COMPILER=clang -D CMAKE_CXX_COMPILER=clang++ \
+            -D CMAKE_BUILD_TYPE=Release \
+            -D CMAKE_TOOLCHAIN_FILE="${{github.workspace}}/vcpkg/scripts/buildsystems/vcpkg.cmake" \
+            -D CMAKE_C_COMPILER_LAUNCHER=ccache -D CMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -D TEST_STATE_RECORDING=OFF \
+            -S ${{github.workspace}} \
+            -B ${{github.workspace}}/build
+
+      - name: Check test_2d_stretching
+        run: |
+          sysctl machdep.cpu.brand_string hw.ncpu
+          cmake --build build --config Release --target test_2d_stretching
+          cd build
+          ctest -R '^test_2d_stretching_particle_relaxation$'
+          echo "=== ORIGINAL CODE"
+          (ctest -R '^test_2d_stretching$' -V --timeout 600 || true) &
+          sleep 300
+          sudo sample test_2d_stretching 10 -file /tmp/s.txt || true
+          wait
+          sudo head -150 /tmp/s.txt || true
+          echo "=== WITH TOLERANCE"
+          sed -i '' 's/while (trial_function > 0.0)/while (trial_function > Eps * deviatoric_Kirchhoff_norm)/' ../src/shared/materials/inelastic_solid.cpp
+          git diff ../src
+          cmake --build . --config Release --target test_2d_stretching
+          for i in 1 2 3; do ctest -R '^test_2d_stretching$' -V --timeout 1000 || true; done
